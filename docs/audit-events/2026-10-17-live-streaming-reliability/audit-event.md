@@ -207,3 +207,32 @@ remain conversation evidence; this archive does not reconstruct missing raw
 logs or exact execution timestamps. Available command logs are copied verbatim
 into the private archive. User report excerpts are labeled as excerpts, and
 the complete fix/decision narrative is maintained here.
+
+
+<a id="streaming-display-2026-11-20"></a>
+## November 20 follow-up | Transcript display and validation tooling
+
+[The published CLI change](https://github.com/JasonLn0711/project_aura/commit/9354b44be9b0d2406a6b6e57c449c8bc8940309d)
+keeps live terminal output incremental when diarization revises earlier speaker
+labels. New lines and text corrections still reach the terminal.
+[The published validation harness](../../../scripts/check_streaming_system.py)
+pairs independently paced PCM replay with the [CLI and offscreen Qt probes](../../../scripts/streaming_display_probe.py).
+Its acceptance thresholds are endpoint-to-display p95 at or below 5 seconds for
+each view, and enhancement backlog p95 at or below 1 second with a maximum of
+3 seconds. The [gate tests](../../../tests/test_streaming_validation.py) cover
+missing endpoint measurements and an empty endpoint set.
+
+The [C4 source map](../../architecture/c4/source-map.md) identifies the timing
+and enhanced-audio journal helpers as evaluation code. The November 20 commits
+establish the published source and checks. The November 23 review of
+`68918c0` passed 10 focused unit tests covering transcript deltas, display
+gate calculations, and evaluation helpers. The October availability results
+above apply to their original runs. For this follow-up, target-runtime
+acceptance remains pending and streaming display latency, ASR accuracy, and
+denoising quality remain `not_evaluated`.
+
+For a separately authorized evaluation, the AURA maintainer should fix the
+runtime and input, retain the receipt and timing evidence in AURA, and record
+the gate outcome against the exact tested revision. Keep PCM and any transcript
+output in private storage. The [November 23 Planning note](https://github.com/JasonLn0711/planning-everything-track/blob/main/weeks/2026-W48/days/2026-11-23.md#aura-streaming-review-2026-11-23)
+tracks capacity and when to revisit the gate.
