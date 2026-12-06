@@ -661,6 +661,12 @@ separates 317 software tests from the two earlier real availability attempts.
 
 ## Recover transcription gaps
 
+For a missing RE-USE worker, provision and verify the runtime on the service
+host before recovery. Inspect the native spool and service cursor separately
+when the capture helper stopped during a failure. The [December 6 recovery
+case](audit-events/2026-12-06-reuse-runtime-repair/audit-event.md#recovery-and-evidence)
+shows how the retained native audio and recovered service export can differ.
+
 A recoverable ASR output error leaves a sample-indexed entry in `asr_issues` and
 allows capture and later chunks to continue. The CLI and GUI display the pending
 gap count. CUDA/worker, storage, corrupt-input and unknown failures still stop

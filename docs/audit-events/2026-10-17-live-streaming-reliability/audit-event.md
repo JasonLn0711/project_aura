@@ -236,3 +236,7 @@ runtime and input, retain the receipt and timing evidence in AURA, and record
 the gate outcome against the exact tested revision. Keep PCM and any transcript
 output in private storage. The [November 23 Planning note](https://github.com/JasonLn0711/planning-everything-track/blob/main/weeks/2026-W48/days/2026-11-23.md#aura-streaming-review-2026-11-23)
 tracks capacity and when to revisit the gate.
+
+The [December 6 runtime repair](../2026-12-06-reuse-runtime-repair/audit-event.md)
+verified the functional capture-to-export path on the local RTX 4090 with
+generated input. The display-latency gate above remains pending.
