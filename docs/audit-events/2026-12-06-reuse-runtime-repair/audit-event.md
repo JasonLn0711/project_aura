@@ -46,3 +46,7 @@ Jason owns the next normal microphone or combined-source recording check.
 The operator can confirm audible input and a decodable M4A for that run.
 The [November 20 display-latency gate](../2026-10-17-live-streaming-reliability/audit-event.md#streaming-display-2026-11-20)
 retains its own evaluation scope.
+
+The [December 7 course closeout](../2026-12-07-transcript-archive/audit-event.md)
+records the stop, export, and archive checks. The next normal-use check remains
+verification of audible physical input and a decodable M4A from the same session.

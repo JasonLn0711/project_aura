@@ -127,6 +127,11 @@ The [September 14 Planning note](https://github.com/JasonLn0711/planning-everyth
 records the operator clarification and its evidence boundary: documenting or
 testing the workflow does not authorize deletion of a real saved session.
 
+The [December 7 closeout](audit-events/2026-12-07-transcript-archive/audit-event.md#course-session-closeout)
+records a course session whose transcript was exported before authorized audio
+removal. The operator checked the session directory and the native capture
+directory separately.
+
 ## Adaptive live segmentation
 
 New recordings use adaptive endpointing and display completed recognition
