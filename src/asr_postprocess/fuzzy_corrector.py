@@ -151,22 +151,13 @@ def _contains_cjk(text: str) -> bool:
     return bool(CJK_RE.search(text))
 
 
-def _candidate_windows(text: str, term: str) -> set[tuple[int, int]]:
-    windows: set[tuple[int, int]] = set()
-    term_length = len(term)
-    if term_length <= 1:
-        return windows
-    for length in range(max(2, term_length - 1), term_length + 2):
-        if length > len(text):
-            continue
-        for start in range(0, len(text) - length + 1):
-            span = text[start : start + length]
-            if span == term or not _contains_cjk(span):
-                continue
-            if any(char.isspace() for char in span):
-                continue
-            windows.add((start, start + length))
-    return windows
+def _candidate_windows(text: str, length: int) -> dict[str, list[int]]:
+    positions: dict[str, list[int]] = {}
+    for start in range(len(text) - length + 1):
+        span = text[start:start + length]
+        if _contains_cjk(span) and not any(char.isspace() for char in span):
+            positions.setdefault(span, []).append(start)
+    return positions
 
 
 def _alias_matches(text: str, entry: GlossaryEntry) -> list[Correction]:
@@ -195,7 +186,7 @@ def _alias_matches(text: str, entry: GlossaryEntry) -> list[Correction]:
     return matches
 
 
-def _fuzzy_matches(text: str, entry: GlossaryEntry, threshold: float) -> list[Correction]:
+def _fuzzy_matches(text: str, entry: GlossaryEntry, threshold: float, windows: dict[int, dict[str, list[int]]]) -> list[Correction]:
     matches: list[Correction] = []
     if _is_ascii_term(entry.term):
         for token in ASCII_TOKEN_RE.finditer(text):
@@ -218,22 +209,22 @@ def _fuzzy_matches(text: str, entry: GlossaryEntry, threshold: float) -> list[Co
                 )
         return matches
 
-    for start, end in _candidate_windows(text, entry.term):
-        span = text[start:end]
-        score = float(fuzz.ratio(span, entry.term))
-        if score >= threshold:
-            matches.append(
-                Correction(
-                    original=span,
-                    corrected=entry.term,
-                    score=round(score, 2),
-                    category=entry.category,
-                    method=METHOD,
-                    accepted=True,
-                    start=start,
-                    end=end,
-                )
-            )
+    term_length = len(entry.term)
+    if term_length > 1:
+        for length in range(max(2, term_length - 1), term_length + 2):
+            if length not in windows:
+                windows[length] = _candidate_windows(text, length)
+            for span, starts in windows[length].items():
+                if span == entry.term:
+                    continue
+                score = float(fuzz.ratio(span, entry.term))
+                if score >= threshold:
+                    for start in starts:
+                        matches.append(Correction(
+                            original=span, corrected=entry.term, score=round(score, 2),
+                            category=entry.category, method=METHOD, accepted=True,
+                            start=start, end=start + length,
+                        ))
     return matches
 
 
@@ -279,11 +270,12 @@ def correct_transcript(
     entries = glossary_entries(payload)
     policy = correction_policy(payload)
 
+    windows: dict[int, dict[str, list[int]]] = {}
     candidates: list[Correction] = []
     for entry in entries:
         threshold = thresholds.get(entry.category, 90.0)
         candidates.extend(_alias_matches(transcript, entry))
-        candidates.extend(_fuzzy_matches(transcript, entry, threshold))
+        candidates.extend(_fuzzy_matches(transcript, entry, threshold, windows))
 
     selected = _select_non_overlapping(candidates, protected_spans=_exact_term_spans(transcript, entries))
     corrections: list[Correction] = []
