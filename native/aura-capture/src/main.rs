@@ -144,14 +144,15 @@ impl Capture {
         self.thread = Some(std::thread::spawn(move || {
             let result = (|| -> Result<()> {
                 let mut last_sync = std::time::Instant::now();
+                let mut raw = vec![[0u8; FRAME]; readers.len()];
+                let mut rms_levels = vec![0.0; readers.len()];
+                let mut mixed = [0u8; FRAME];
                 while !stopped.load(Ordering::Acquire) {
                     if frames.load(Ordering::Acquire).is_multiple_of(34) {
                         check_space(&directory)?;
                     }
-                    let mut raw = Vec::new();
-                    for reader in &mut readers {
-                        let mut frame = vec![0u8; FRAME];
-                        if let Err(e) = reader.read_exact(&mut frame) {
+                    for (reader, frame) in readers.iter_mut().zip(&mut raw) {
+                        if let Err(e) = reader.read_exact(frame) {
                             if stopped.load(Ordering::Acquire) {
                                 return Ok(());
                             }
@@ -161,14 +162,14 @@ impl Capture {
                             }
                             return Err(e).context("audio source ended before a complete frame");
                         }
-                        raw.push(frame);
                     }
-                    let mixed = if raw.len() == 1 {
-                        raw[0].clone()
+                    let output = if raw.len() == 1 {
+                        &raw[0]
                     } else {
-                        mix(&raw)
+                        mix_into(&raw, &mut rms_levels, &mut mixed);
+                        &mixed
                     };
-                    spool.write_all(&mixed)?;
+                    spool.write_all(output)?;
                     if count > 1 {
                         for frame in &raw {
                             spool.write_all(frame)?;
@@ -211,42 +212,48 @@ fn check_space(path: &std::path::Path) -> Result<()> {
     }
     Ok(())
 }
-fn mix(raw: &[Vec<u8>]) -> Vec<u8> {
-    let samples: Vec<Vec<f32>> = raw
-        .iter()
-        .map(|f| {
-            f.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32)
-                .collect()
-        })
-        .collect();
-    let rms: Vec<f32> = samples
-        .iter()
-        .map(|s| (s.iter().map(|v| v * v).sum::<f32>() / 480.).sqrt())
-        .collect();
-    let active: Vec<usize> = (0..rms.len()).filter(|&i| rms[i] >= 80.).collect();
-    if active.is_empty() {
-        return vec![0; FRAME];
-    }
-    let target = active.iter().map(|&i| rms[i]).sum::<f32>() / active.len() as f32;
-    let mut mixed = vec![0f32; 480];
-    for &i in &active {
-        let gain = if active.len() == 1 {
-            1.
-        } else {
-            (target / rms[i]).clamp(0.5, 3.)
-        };
-        for (out, v) in mixed.iter_mut().zip(&samples[i]) {
-            *out += v * gain / active.len() as f32;
+fn mix_into(raw: &[[u8; FRAME]], rms_levels: &mut [f32], output: &mut [u8; FRAME]) {
+    let mut total = 0.0;
+    let mut active = 0;
+    for (frame, rms) in raw.iter().zip(rms_levels.iter_mut()) {
+        let power: f32 = frame
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| {
+                let sample = i16::from_le_bytes(*b) as f32;
+                sample * sample
+            })
+            .sum();
+        *rms = (power / 480.).sqrt();
+        if *rms >= 80. {
+            total += *rms;
+            active += 1;
         }
     }
-    let gain = if active.len() > 1 { 0.8 } else { 1. };
-    mixed
-        .iter()
-        .flat_map(|v| ((v * gain).clamp(-32768., 32767.) as i16).to_le_bytes())
-        .collect()
+    if active == 0 {
+        output.fill(0);
+        return;
+    }
+    let target = total / active as f32;
+    let mut mixed = [0f32; FRAME / 2];
+    for (frame, &rms) in raw.iter().zip(rms_levels.iter()) {
+        if rms < 80. {
+            continue;
+        }
+        let gain = if active == 1 {
+            1.
+        } else {
+            (target / rms).clamp(0.5, 3.)
+        };
+        for (sample, bytes) in mixed.iter_mut().zip(frame.as_chunks::<2>().0) {
+            *sample += i16::from_le_bytes(*bytes) as f32 * gain / active as f32;
+        }
+    }
+    let headroom = if active > 1 { 0.8 } else { 1. };
+    for (bytes, sample) in output.as_chunks_mut::<2>().0.iter_mut().zip(mixed) {
+        *bytes = ((sample * headroom).clamp(-32768., 32767.) as i16).to_le_bytes();
+    }
 }
 fn event(value: Value) {
     println!("{value}");
@@ -507,6 +514,15 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn mix(input: &[Vec<u8>]) -> Vec<u8> {
+        let frames: Vec<[u8; FRAME]> = input
+            .iter()
+            .map(|v| v.as_slice().try_into().unwrap())
+            .collect();
+        let mut output = [0; FRAME];
+        mix_into(&frames, &mut vec![0.; frames.len()], &mut output);
+        output.to_vec()
+    }
     #[test]
     fn completed_export_can_retain_review_audio() {
         assert!(delivery_ready("ready", true, false));
