@@ -29,6 +29,76 @@ def pending_delivery_server(root):
 
 
 class NativeCaptureTests(unittest.TestCase):
+    def test_stop_hands_off_to_next_native_capture_before_previous_export(self):
+        binary = helper()
+        context = multiprocessing.get_context("spawn")
+        exporting, release_export = context.Event(), context.Event()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            server = context.Process(target=test_server, args=(str(root / "service"), exporting, release_export))
+            server.start()
+            producers = []
+            try:
+                connection_file = root / "service/connection.json"
+                deadline = time.monotonic() + 10
+                while not connection_file.exists():
+                    self.assertLess(time.monotonic(), deadline, "Service did not start")
+                    time.sleep(.02)
+                connection = json.loads(connection_file.read_text())
+
+                def start_capture(sid, sample, frames):
+                    pcm = root / f"{sid}.pcm"
+                    pcm.write_bytes(sample * 480 * frames)
+                    config = dict(version=1, connection=connection, session_id=sid, sources=[],
+                                  input_pcm=str(pcm), directory=str(root / sid))
+                    process = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                               stderr=subprocess.PIPE, text=True)
+                    producers.append(process)
+                    process.stdin.write(json.dumps(config) + "\n")
+                    process.stdin.close()
+                    return process
+
+                def wait_for_audio(client, sid):
+                    deadline = time.monotonic() + 10
+                    while client.request("get", {"session_id": sid})["samples"] < 480:
+                        self.assertLess(time.monotonic(), deadline, "No durable capture frames")
+                        time.sleep(.02)
+
+                with AuraClient(connection) as client:
+                    args = {"capture_location": "client", "capture_backend": "rust"}
+                    a = client.request("record", args)["id"]
+                    wait_state(client, a, "recording")
+                    first = start_capture(a, b"\xe8\x03", 200)
+                    wait_for_audio(client, a)
+                    self.assertEqual(client.request("stop", {"session_id": a})["state"], "stopping")
+                    b = client.request("record", args)["id"]
+                    wait_state(client, b, "recording")
+                    second = start_capture(b, b"\xd0\x07", 24)
+                    self.assertTrue(exporting.wait(8), "First export did not begin")
+                    wait_for_audio(client, b)
+                    self.assertEqual(client.request("get", {"session_id": a})["state"], "exporting")
+                    self.assertIsNone(first.poll())
+                    for sid, expected in ((a, b"\xe8\x03"), (b, b"\xd0\x07")):
+                        journal = root / "service/sessions" / sid / ".capture/mixed.pcm"
+                        self.assertEqual(journal.read_bytes()[:960], expected * 480)
+                    release_export.set()
+                    for sid, native in ((a, first), (b, second)):
+                        session = wait_state(client, sid, "ready")
+                        self.assertTrue(session["transcript"])
+                        self.assertTrue(session["delivery_committed"])
+                        self.assertIn(sid, session["artifacts"]["m4a"])
+                        self.assertEqual(native.wait(timeout=10), 0, native.stderr.read())
+                    self.assertEqual(session["samples"], 24 * 480)
+            finally:
+                release_export.set()
+                for native in producers:
+                    if native.poll() is None:
+                        native.kill()
+                        native.wait()
+                    native.stderr.close()
+                server.terminate()
+                server.join(timeout=10)
+
     def test_ready_with_review_gaps_exits_successfully_and_retains_spool(self):
         binary = helper()
         with tempfile.TemporaryDirectory() as root:

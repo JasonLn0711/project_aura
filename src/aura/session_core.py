@@ -14,6 +14,7 @@ from aura.audio.recording_session import RecordingSession, write_session_manifes
 PROFILES = {"reuse-v1": ("off", "off")}
 
 ACTIVE = {"starting", "recording", "pausing", "paused", "stopping", "draining", "importing", "refining", "exporting"}
+CAPTURING = {"recording", "pausing", "paused", "stopping"}
 
 
 def now():
@@ -123,6 +124,7 @@ class SessionCore:
         self.detectors = {}
         self.producers = set()
         self.enhancers = {}
+        self.live_enhancement_slot = threading.Lock()
         self.recoveries = {}
         self.enhancement_worker_factory = enhancement_worker_factory
         self.pool = None
@@ -156,9 +158,26 @@ class SessionCore:
     def _schedule(self):
         with self.changed:
             while not self.shutdown:
-                for s in list(self.sessions.values()):
-                    if s["state"] in ("recording", "paused") and s.get("stop_at", "9999") <= now():
+                timestamp = now()
+                for s in self.sessions.values():
+                    if s["state"] in ("starting", "recording", "paused") and s.get("stop_at", "9999") <= timestamp:
                         self._request("stop", {"session_id": s["id"]})
+                    if s["state"] == "scheduled" and s["start_at"] <= timestamp:
+                        try:
+                            self._record_available()
+                        except ValueError as exc:
+                            s.update(state="failed", error=str(exc))
+                        else:
+                            s["state"] = "starting"
+                        self._save(s)
+                if not any(s["state"] in CAPTURING or
+                           (s["state"] == "failed" and s["producer_connected"])
+                           for s in self.sessions.values()):
+                    pending = next((s for s in self.sessions.values() if s["state"] == "starting"), None)
+                    if pending:
+                        pending["state"] = "recording"
+                        self._job(pending, "load", prompt=pending["options"]["prompt"], hotwords=pending["options"]["hotwords"])
+                        self._save(pending)
                 self.changed.wait(.1)
 
     def _save(self, session, event="session.updated", *, progress=False):
@@ -196,12 +215,19 @@ class SessionCore:
             raise ValueError("ASR model is loading or unloading; wait for /model status before starting work.")
 
     def _available(self):
-        self._model_available()
         active = next((s for s in self.sessions.values() if s["state"] in ACTIVE), None)
         if active:
             raise ValueError(f"A recording or transcription job is active ({active['state']}); "
                              f"/attach {active['id']} to inspect or /stop {active['id']} to finish it. "
                              "/quit only detaches; recording continues.")
+        self._model_available()
+
+    def _record_available(self):
+        if self.model_control:
+            raise ValueError("A model change is in progress; wait for /model status before starting a recording.")
+        for active in self.sessions.values():
+            if active["state"] in ("starting", "recording", "pausing", "paused"):
+                raise ValueError(f"A recording is active ({active['state']}); /stop {active['id']} to finish it.")
 
     def _new(self, args, state):
         from aura.asr.hotwords import validate_cached_context
@@ -385,7 +411,7 @@ class SessionCore:
                 from aura.native_capture import preflight
                 preflight(args.get("source", "system_microphone"))
         if command == "record":
-            self._available()
+            self._record_available()
             if args.get("source", "system_microphone") not in ("microphone", "system", "system_microphone"):
                 raise ValueError("Unknown capture source")
             if args.get("capture_location", "server") not in ("server", "client"):
@@ -406,7 +432,6 @@ class SessionCore:
             if stop_at is not None:
                 s["stop_at"] = stop_at
                 self._save(s)
-            self._job(s, "load", **{k: opts[k] for k in ("prompt", "hotwords")})
             return s
         if command == "schedule":
             if args.get("capture_location", "server") != "server":
@@ -437,13 +462,19 @@ class SessionCore:
         if s["state"] == "deleting":
             raise ValueError("Session deletion is incomplete; retry /delete with confirmation")
         if command == "capture.failed":
-            self._flush(s)
             message = str(args.get("error", "Capture failed"))[:2000]
+            if s["state"] == "failed":
+                s["capture_error"] = message
+                self._save(s)
+                return s
+            if s["state"] not in CAPTURING and s["state"] != "starting":
+                return s
+            self._flush(s)
             if s.get("error"):
                 s["capture_error"] = message
             else:
                 s["error"] = message
-            s.update(state="failed", producer_connected=False)
+            s["state"] = "failed"
             self._save(s)
             return s
         if command == "producer.open":
@@ -476,13 +507,13 @@ class SessionCore:
             s["capture_paused_ack"] = False
             s["state"] = "recording"
         elif command == "stop":
-            if s["state"] == "scheduled":
+            if s["state"] in ("scheduled", "starting"):
                 s["state"] = "cancelled"
                 self._save(s)
                 return s
             if s["state"] in ("ready", "stopping", "draining"):
                 return s
-            if s["state"] not in ("recording", "paused", "pausing", "starting"):
+            if s["state"] not in ("recording", "paused", "pausing"):
                 raise ValueError("Stop requires an active recording")
             s["state"] = "stopping" if s["producer_connected"] or s.get("stream") else "draining"
             if s["state"] == "draining":
@@ -751,6 +782,8 @@ class SessionCore:
             if sid not in self.recordings:
                 rec = RecordingSession.start(self.directory(sid), recording_name=sid, capture_mode=s["source"], sample_rate=SAMPLE_RATE, sample_width=2)
                 rec.manifest["meeting_id"] = sid
+                if s["options"].get("profile") == "reuse-v1":
+                    rec.manifest["enhancement_delivery_mode"] = "live-pcm"
                 write_session_manifest(rec.manifest_path, rec.manifest)
                 self.recordings[sid] = rec
             data = {track: pcm[i * CHUNK_SIZE * 2:(i + 1) * CHUNK_SIZE * 2] for i, track in enumerate(tracks)}
@@ -897,6 +930,7 @@ class SessionCore:
             if command == "model.load":
                 result = self._execute("load", {"options": options_for({"asr_model": key})})
                 with self.changed:
+                    self.model_control = None
                     self.keep_model = True
                     self.model_state = dict(state="loaded", asr_model=key, runtime=result, error=None)
                     self.db.execute("INSERT OR REPLACE INTO preferences VALUES (?,?)", ("asr_model", json.dumps(key)))
@@ -905,6 +939,7 @@ class SessionCore:
                 if self.pool:
                     self.pool.shutdown()
                 with self.changed:
+                    self.model_control = None
                     self.pool = None
                     self.keep_model = False
                     self.model_state = dict(state="unloaded", asr_model=None, error=None)
@@ -912,6 +947,7 @@ class SessionCore:
             if self.pool:
                 self.pool.shutdown()
             with self.changed:
+                self.model_control = None
                 self.pool = None
                 self.keep_model = False
                 self.model_state = dict(state="error", asr_model=key, error=str(exc))
@@ -936,7 +972,6 @@ class SessionCore:
                 if self.shutdown:
                     break
                 control = self.model_control
-                self.model_control = None
             if control:
                 self._control_model(*control)
                 continue
@@ -946,34 +981,28 @@ class SessionCore:
                 # A control request may arrive between the two lock acquisitions.
                 if self.model_control:
                     continue
-                for s in self.sessions.values():
-                    if s["state"] == "scheduled" and s["start_at"] <= now():
-                        try:
-                            self._available()
-                            s["state"] = "starting"
-                            self._job(s, "load", prompt=s["options"]["prompt"], hotwords=s["options"]["hotwords"])
-                        except ValueError as exc:
-                            s.update(state="failed", error=str(exc))
-                        self._save(s)
-                    if s["state"] in ("recording", "paused") and s.get("stop_at", "9999") <= now():
-                        self._request("stop", {"session_id": s["id"]})
                 row = next((r for r in self.db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY id")
                     if self.sessions[r["session"]]["state"] not in ("paused", "pausing", "recoverable", "failed", "deleting")
                     and self._enhanced_job_ready(r)), None)
-                if not row:
-                    for s in self.sessions.values():
-                        if s["state"] == "draining":
-                            self._finalize(s)
+                finalizing = next((s for s in self.sessions.values()
+                                   if s["state"] == "draining" and self._can_finalize(s)
+                                   and not self.db.execute("SELECT 1 FROM jobs WHERE session=? AND state IN ('queued', 'running') LIMIT 1",
+                                                           (s["id"],)).fetchone()), None)
+                if finalizing is None and not row:
                     if self.pool and not self.keep_model and not any(s["state"] in ACTIVE for s in self.sessions.values()):
                         self.pool.shutdown()
                         self.pool = None
                         self.model_state = dict(state="unloaded", asr_model=None, error=self.model_state.get("error"))
                     self.changed.wait(0.2)
                     continue
-                if row["kind"] != "export" and (self.pool is None or self.pool_model != json.loads(row["payload"])["options"].get("asr_model", "breeze")):
-                    self.model_state = dict(state="loading", asr_model=json.loads(row["payload"])["options"].get("asr_model", "breeze"), error=None)
-                self.db.execute("UPDATE jobs SET state='running' WHERE id=?", (row["id"],))
-                self.db.commit()
+                if finalizing is None:
+                    if row["kind"] != "export" and (self.pool is None or self.pool_model != json.loads(row["payload"])["options"].get("asr_model", "breeze")):
+                        self.model_state = dict(state="loading", asr_model=json.loads(row["payload"])["options"].get("asr_model", "breeze"), error=None)
+                    self.db.execute("UPDATE jobs SET state='running' WHERE id=?", (row["id"],))
+                    self.db.commit()
+            if finalizing is not None:
+                self._finalize(finalizing)
+                continue
             try:
                 if row["kind"] == "load":
                     self._start_diarization(self.sessions[row["session"]])
@@ -987,8 +1016,6 @@ class SessionCore:
                         s["runtime"] = result["runtime"]
                     if row["kind"] == "load":
                         s["runtime"] = result
-                        if s["state"] == "starting":
-                            s["state"] = "recording"
                     elif row["kind"] == "chunk":
                         text = result["text"].strip()
                         payload = json.loads(row['payload'])
@@ -1083,6 +1110,12 @@ class SessionCore:
                             s["state"] = "paused"
                         self._save(s)
                         continue
+                    if row["kind"] == "load":
+                        s["warning"] = f"ASR startup failed; captured audio is retained: {exc}"
+                        self.model_state = dict(state="error", asr_model=payload["options"].get("asr_model", "breeze"), error=str(exc))
+                        self.db.execute("UPDATE jobs SET state='failed' WHERE id=?", (row["id"],))
+                        self._save(s)
+                        continue
                     s.update(state="failed", error=s.get("error") or str(exc))
                     if row["kind"] != "export":
                         self.keep_model = False
@@ -1090,44 +1123,67 @@ class SessionCore:
                     self.db.execute("UPDATE jobs SET state='failed' WHERE id=?", (row["id"],))
                     self._save(s)
 
-    def _finalize(self, s):
+    def _can_finalize(self, s):
         if s["options"].get("diarization", False) and s.get("diarization", {}).get("state") not in ("completed", "failed"):
-            return
+            return False
         if s.get('enhancement', {}).get('recovery_scanning'):
-            return
+            return False
         if self.live_repair.active_session == s['id']:
-            return
-        if s["options"].get("profile") == "reuse-v1" and not s["enhancement"].get("live_complete"):
-            return
+            return False
+        return s["options"].get("profile") != "reuse-v1" or s["enhancement"].get("live_complete")
+
+    def _finalize(self, s):
         try:
             from aura.reuse_recovery import resolve_scanned_gaps
-            resolve_scanned_gaps(s)
-            rec = self.recordings.pop(s["id"], None)
+            with self.changed:
+                resolve_scanned_gaps(s)
+                rec = self.recordings.pop(s["id"], None)
             if rec:
                 if s["options"].get("profile") == "reuse-v1":
                     rec.manifest["enhancement_strategy"] = "reuse-v1"
-                    rec.manifest.setdefault("audio_cleanup_pending", []).append(".capture/enhanced.pcm")
+                    journal = ".capture/enhanced.pcm"
+                    if rec.manifest.get("enhancement_delivery_mode") == "live-pcm":
+                        rec.manifest["reuse_delivery"] = dict(journal=journal, samples=s["samples"], repairs=[])
+                    rec.manifest.setdefault("audio_cleanup_pending", []).append(journal)
                 paths = rec.finalize(keep_pcm=True)
-                s["artifacts"].update({"wav": str(paths["mixed"])})
-            self._write_text(s, "live.txt", s["live_text"])
-            self._write_text(s, "transcript.txt", s["transcript"])
-            self._write_search_artifacts(s)
-            finished_diarizer = self.diarizers.pop(s["id"], None)
-            if finished_diarizer:
-                finished_diarizer.close()
-            s["state"] = "ready"
-            if s.pop("recovery_active", False):
-                self._write_text(s, "recovered.txt", s["live_text"])
-                if not any(i["status"] == "pending" for i in s.get("asr_issues", [])):
-                    if s.get("error"):
-                        s["recovered_error"] = s.pop("error")
-                    s["error"] = None
-            # Recovery also reaches this path after the original recorder is gone.
-            if s["artifacts"].get("wav") or s["artifacts"].get("m4a"):
-                s["state"] = "exporting"
-                self._job(s, "export", path=s["artifacts"].get("wav") or s["artifacts"]["m4a"])
+                with self.changed:
+                    s["artifacts"]["wav"] = str(paths["mixed"])
+            with self.changed:
+                self._finish_finalization(s)
         except Exception as exc:
-            s.update(state="failed", error=str(exc))
+            with self.changed:
+                s.update(state="failed", error=str(exc))
+                self._save(s)
+
+    def _finish_finalization(self, s):
+        self._write_text(s, "live.txt", s["live_text"])
+        self._write_text(s, "transcript.txt", s["transcript"])
+        self._write_search_artifacts(s)
+        manifest_path = self.directory(s["id"]) / "session.json"
+        manifest = json.loads(manifest_path.read_text())
+        if delivery := manifest.get("reuse_delivery"):
+            repairs = []
+            for row in self.db.execute("SELECT payload FROM jobs WHERE session=? AND kind='chunk' AND state='done' ORDER BY id", (s["id"],)):
+                payload = json.loads(row["payload"])
+                if payload.get("enhancement_gap_id"):
+                    repairs.append(dict(start=payload["start"], end=payload["end"],
+                                        path=str(Path(payload["path"]).relative_to(manifest_path.parent))))
+            delivery["repairs"] = repairs
+            write_session_manifest(manifest_path, manifest)
+        finished_diarizer = self.diarizers.pop(s["id"], None)
+        if finished_diarizer:
+            finished_diarizer.close()
+        s["state"] = "ready"
+        if s.pop("recovery_active", False):
+            self._write_text(s, "recovered.txt", s["live_text"])
+            if not any(i["status"] == "pending" for i in s.get("asr_issues", [])):
+                if s.get("error"):
+                    s["recovered_error"] = s.pop("error")
+                s["error"] = None
+        # Recovery also reaches this path after the original recorder is gone.
+        if s["artifacts"].get("wav") or s["artifacts"].get("m4a"):
+            s["state"] = "exporting"
+            self._job(s, "export", path=s["artifacts"].get("wav") or s["artifacts"]["m4a"])
         self._save(s)
 
     def _pending_audio(self, s):

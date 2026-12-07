@@ -172,7 +172,7 @@ changes only when the corresponding tag is published.
 | Transcript editor | Supports ordinary text editing and export with concurrent-edit protection during refinement |
 | Speaker diarization | Identifies up to eight speakers with Nemotron in live recordings and complete files; enabled by default |
 | Evidence search | Rebuilds a local SQLite FTS5 index for meetings, segments, and confirmed actions |
-| Audio preparation | Uses NVIDIA Real-time RE-USE for live audio and offline RE-USE before M4A export, with normalization and progress telemetry |
+| Audio preparation | Uses NVIDIA Real-time RE-USE for live audio and reuses the enhanced PCM for normalized M4A export |
 | Meeting-distance modes | Offers `off`, `normal`, `far-speaker`, and `rescue-offline` policies with explicit activation paths |
 | Track Splitter | Finds natural pause points around a target duration and exports ordered media chunks |
 | Runtime Diagnostics | Reports GPU, CUDA, ASR model, FFmpeg, audio device, disk capacity, and output-path readiness |
@@ -493,7 +493,7 @@ recovery, dependencies, and validation boundaries.
 | Live energy gate | `1000.0 RMS` |
 | Recording delivery format | `M4A / AAC-LC 96k` |
 | Meeting distance mode | `normal` through the Light profile |
-| Audio enhancement | Fixed `reuse-v1`: NVIDIA Real-time RE-USE / offline RE-USE |
+| Audio enhancement | Fixed `reuse-v1`: NVIDIA Real-time RE-USE with retained-source recovery |
 | Speaker diarization | Enabled; `nvidia/Nemotron-3-Diarization`; up to `8` speakers |
 | Traditional Chinese punctuation | Active |
 | Splitter target | `40 minutes` |
@@ -716,10 +716,12 @@ Historical reports remain dated evidence of the former implementation.
 ### NVIDIA RE-USE audio processing
 
 New sessions use the fixed `reuse-v1` strategy. Real-time RE-USE enhances the
-persisted capture stream before VAD and live ASR. After Stop, offline RE-USE
-processes the complete original recording, including nonspeech, before volume
-normalization and 16 kHz mono AAC/M4A export. Stop drains pending live ASR;
-it does not run another full ASR pass. Live transcripts and edits are preserved.
+persisted capture stream before VAD and live ASR. Stop finishes the remaining
+live frames and pending ASR. Export uses that enhanced PCM for volume normalization
+and 16 kHz mono AAC/M4A encoding. Live transcripts and edits are preserved.
+Use `/record` after `/stop` to reserve the next session. It starts receiving audio
+as soon as the previous capture acknowledges its final frame, while earlier
+sessions can continue processing. See the [shared session workflow](docs/shared-sessions-2026-09-08.md).
 
 ClearVoice and the previous selectable enhancement backends are retired from
 product operation. Existing profile preferences migrate to RE-USE. Explicit

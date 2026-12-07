@@ -18,7 +18,8 @@ class ReuseSessionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'removed'):
             options_for({'profile': 'light'})
 
-    def test_stop_enhances_original_and_never_queues_full_asr(self):
+    def test_stop_exports_live_enhancement_without_repeating_reuse_or_full_asr(self):
+        from aura.audio.export import normalize_wav_to_recording_audio
         original = b'\x01\x02' * 480
         enhanced = b'\x03\x04' * 480
         seen = []
@@ -32,10 +33,12 @@ class ReuseSessionTests(unittest.TestCase):
             def push(self, pcm, **kwargs):
                 return enhanced
             def enhance_file(self, source, target):
-                with wave.open(str(source), 'rb') as f:
-                    seen.append(f.readframes(f.getnframes()))
-                return super().enhance_file(source, target)
-        with tempfile.TemporaryDirectory() as root, patch('aura.audio.vad.SileroStreamVAD', return_value=Speech()), patch('aura.audio.reuse.ReuseWorker', Worker):
+                raise AssertionError("Stop must not run offline RE-USE")
+        def encode(source, *args, **kwargs):
+            with wave.open(str(source), 'rb') as f:
+                seen.append(f.readframes(f.getnframes()))
+            return normalize_wav_to_recording_audio(source, *args, **kwargs)
+        with tempfile.TemporaryDirectory() as root, patch('aura.audio.vad.SileroStreamVAD', return_value=Speech()), patch('aura.audio.reuse.ReuseWorker', Worker), patch('aura.audio.export.normalize_wav_to_recording_audio', side_effect=encode):
             core = SessionCore(root, diarization_factory=Diarizer, executor=fake_inference, enhancement_worker_factory=Worker)
             try:
                 sid = core.request('record')['id']
@@ -46,7 +49,7 @@ class ReuseSessionTests(unittest.TestCase):
                 core.request('stop', {'session_id': sid})
                 result = wait_state(core, sid, 'ready')
                 self.assertEqual(result['transcript'], 'User edit')
-                self.assertEqual(seen, [original * 12])
+                self.assertEqual(seen, [enhanced * 12])
                 self.assertEqual(diarized, [original * 12])
                 self.assertEqual(result['diarization']['state'], 'completed')
                 self.assertEqual(result['diarization']['processed_sample'], 12 * 480)
@@ -56,6 +59,9 @@ class ReuseSessionTests(unittest.TestCase):
                 self.assertTrue(chunks)
                 self.assertTrue(all(Path(c['path']).name == 'enhanced.pcm' for c in chunks))
                 self.assertTrue(result['delivery_committed'])
+                manifest = json.loads((core.directory(sid) / 'session.json').read_text())
+                self.assertEqual(manifest['live_enhancement']['samples'], 12 * 480)
+                self.assertNotIn('offline_enhancement', manifest)
                 self.assertFalse(list(core.directory(sid).rglob('*.pcm')))
                 self.assertFalse(list(core.directory(sid).rglob('*.wav')))
                 before = len(jobs)

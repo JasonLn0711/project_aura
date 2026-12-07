@@ -67,6 +67,8 @@ def capture(session_id, ssh=None, *, input_pcm=None, connection=None):
             if session['state'] != 'starting':
                 break
             time.sleep(.1)
+        if session['state'] != 'recording' and not session.get('stream'):
+            return
         if not client.request('capabilities').get('audio_stream_v2'):
             raise RuntimeError('The running service lacks Rust capture support. Finish active work, then restart the service from the updated installation.')
         directory = connection_file().parent / 'capture_sources' / session_id / 'native'

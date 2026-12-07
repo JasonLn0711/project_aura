@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,6 +18,31 @@ from aura.audio.export import (
 
 
 class AudioExportTests(unittest.TestCase):
+    def test_live_export_uses_completed_repairs_and_rejects_truncated_journals(self):
+        from aura.audio.retention import _write_live_reuse_wav
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            raw = directory / "raw.wav"
+            target = directory / "delivery.wav"
+            journal = directory / "enhanced.pcm"
+            repair = directory / "repair.pcm"
+            with wave.open(str(raw), "wb") as stream:
+                stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                stream.writeframes(b"\x09\x00" * 4)
+            journal.write_bytes(b"\x01\x00" * 4)
+            repair.write_bytes(b"\x00\x00" + b"\x02\x00" * 2)
+            delivery = dict(journal=journal.name, samples=4, repairs=[
+                dict(path=repair.name, start=1, end=3),
+            ])
+            _write_live_reuse_wav(raw, target, delivery)
+            with wave.open(str(target), "rb") as stream:
+                self.assertEqual(stream.readframes(4), b"\x01\x00\x02\x00\x02\x00\x01\x00")
+            journal.write_bytes(b"\x01\x00")
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                _write_live_reuse_wav(raw, target, delivery)
+            self.assertTrue(raw.is_file())
+
     def test_default_audio_path_for_wav_replaces_suffix_with_m4a(self):
         self.assertEqual(audio_path_for_wav("/tmp/example.wav"), Path("/tmp/example.m4a"))
 

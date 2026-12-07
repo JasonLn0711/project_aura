@@ -8,7 +8,8 @@ and downloadable SVG/PNG diagrams.
 
 October 18 follow-up: [speech-suppression diagnosis and recovery](audit-events/2026-10-18-reuse-speech-guard/audit-event.md)
 records live-only speech protection, bounded repair and retained-audio completion.
-Offline RE-USE keeps its reference algorithm; Stop remains export-only.
+The linked audit records the release behavior at the time. Current recording
+exports normalize and encode the live RE-USE journal after the stop boundary.
 
 AURA now runs one session service per operating-system account. The desktop and
 terminal use `aura.sdk.AuraClient` for the same sessions, settings, revision
@@ -52,16 +53,25 @@ product work package.
 
 `aura schedule --start-at 2026-10-01T09:00:00+08:00 --stop-at
 2026-10-01T10:00:00+08:00 --source microphone` schedules capture on
-the service host. The service must remain running. One active recording owns
-the inference slot; imported media queues serially.
+the service host. The service must remain running.
+
+After `/stop`, use `/record` to reserve the next session. The new capture
+starts after the previous producer releases its audio sources and acknowledges
+its final frame. It can save audio while the previous session finishes RE-USE,
+transcription, or export. Each session keeps separate audio and transcript
+files. ASR and export jobs share a serial inference queue, so live text may lag
+when earlier work is still running.
+Stop drains pending frames and flushes the live RE-USE stream. Export uses
+the completed enhanced PCM, including completed repair ranges. Unresolved
+gaps keep the original audio available for recovery.
 
 To start immediately and stop at a specified time, use
 `/record --source system --model breeze --stop-at "2026-10-01T19:00:00+08:00"`.
 Choose a future ISO 8601 timestamp including the timezone; `+08:00` is Taiwan
 time. The deadline is saved with the session and uses the same stop handling
 as scheduled recordings. Recognition/finalization can continue after capture
-stops. Deadline checks run between inference jobs, so this is not a hard
-real-time cutoff. An older service is rejected before starting a timed recording;
+stops. The capture scheduler checks deadlines independently of the inference
+queue. An older service is rejected before starting a timed recording;
 finish active work and restart the service to activate this capability.
 
 `/quit` and terminal closure detach without stopping recording. If `/model`

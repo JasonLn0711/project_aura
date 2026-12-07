@@ -163,9 +163,6 @@ impl Capture {
                         }
                         raw.push(frame);
                     }
-                    if stopped.load(Ordering::Acquire) {
-                        break;
-                    }
                     let mixed = if raw.len() == 1 {
                         raw[0].clone()
                     } else {
@@ -419,10 +416,10 @@ async fn run(cfg: Init, mut updates: tokio::sync::mpsc::Receiver<Connection>) ->
                     _ = tokio::signal::ctrl_c() => { forced_stop = true; capture.stop(); }
                     _ = tick.tick() => {
                         if deadline.is_some_and(|d|tokio::time::Instant::now() >= d) { forced_stop = true; }
-                        if let Some(error) = capture.error.lock().unwrap().clone() { bail!("capture: {error}"); }
                         if matches!(state.as_str(),"failed"|"recoverable"|"ready") { capture.stop(); bail!("Session stopped accepting audio: {state}"); }
                         if state == "recording" && !forced_stop { capture.start(&cfg,&tracks)?; }
                         if forced_stop || state != "recording" { capture.stop(); }
+                        if let Some(error) = capture.error.lock().unwrap().clone() { bail!("capture: {error}"); }
                         let produced = manifest.base_sequence + capture.frames.load(Ordering::Acquire);
                         if !finishing && sent < produced && sent - ack < WINDOW && state != "paused"
                             && (produced-sent >= 4 || last_send.elapsed() >= Duration::from_millis(120) || state != "recording" || capture.eof.load(Ordering::Acquire)) {

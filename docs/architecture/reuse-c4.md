@@ -7,8 +7,8 @@ document owns the detailed RE-USE policy and its measured validation boundaries.
 Status: implemented. Both pinned models and five-minute public-audio capture
 have executed successfully on GB10. The [availability packet](../../artifacts/reuse-availability-2026-10-17/README.md)
 records Brave validation and account-service activation separately.
-The latest user decision is authoritative: Stop enhances audio only. It does not
-start a second full ASR pass. Live text and user edits remain authoritative.
+Stop finishes pending live enhancement and ASR, then prepares delivery from
+the enhanced journal. Live text and user edits remain authoritative.
 
 The [speech-guard validation receipt](../../artifacts/reuse-speech-guard-2026-10-18/validation.json)
 records functional GPU replay, idle activation and native capture completion.
@@ -53,8 +53,7 @@ flowchart LR
   Enhanced --> VAD[VAD / ASR intervals]
   VAD --> ASR[Existing CTranslate2 CUDA worker]
   ASR --> Text[Live transcript / edits]
-  Journal --> Offline[Offline RE-USE worker after Stop]
-  Offline --> Encode[FFmpeg normalization / AAC]
+  Enhanced --> Encode[FFmpeg normalization / AAC after Stop]
   Encode --> Delivery[Validated M4A / atomic manifest]
 ```
 
@@ -76,7 +75,7 @@ state. Excess work stays on disk.
 | Stream protocol | Ownership, raw durability, replay conflict detection | Durable raw cursor |
 | Enhancement consumer | Stateful replay, enhanced PCM, VAD, job deduplication | Enhanced cursor and pause boundaries |
 | ASR scheduler | GPU jobs and live result publication | Jobs, segments, live.txt |
-| Export worker | Original audio → offline RE-USE → AAC | Model revision and processing receipt |
+| Export worker | Enhanced PCM and completed repair ranges → AAC | Live-audio delivery receipt |
 | Retention | Validate, publish, then remove registered working audio | Manifest and cleanup pending list |
 
 On failure, preserve original audio and report the failing stage. Never silently
@@ -175,9 +174,9 @@ also live in the session manifest, so standalone delivery cleanup cannot bypass
 the retention gate. Stop still drains live work and exports audio; it does not
 launch a full recording ASR pass.
 
-The inference safety watchdog measures export inactivity. Advancing offline
-sample counts or encoding bytes extend its deadline; unchanged progress and
-heartbeats do not. Long recordings can finish while stalled workers remain
+The inference safety watchdog measures export inactivity. Growing WAV or M4A
+scratch files extend its deadline. Advancing offline sample counts also count
+for legacy delivery. Long recordings can finish while stalled workers remain
 bounded and their original audio stays recoverable.
 
 ## C4 — Code and interfaces
@@ -215,7 +214,7 @@ hop, centered reflect padding, overlap-add normalization and exact final length.
 Very short intervals use explicit deterministic padding. Exit layer is 8,
 look-ahead is 0, model precision is FP32. Padding does not advance capture time.
 
-Offline inference reads the complete original source, including nonspeech.
+Offline inference for imported media reads the complete original source, including nonspeech.
 It uses five-second windows with 50% overlap and the official final-window
 placement. Accumulation holds at most five seconds in memory. It never takes
 Real-time RE-USE output as its input. Normalization and clipping are separate
@@ -229,14 +228,13 @@ sequenceDiagram
   participant Service
   participant Live as Real-time RE-USE
   participant ASR
-  participant Offline as Offline RE-USE
   participant Store
   Producer->>Service: Final durable sequence and Stop acknowledgement
+  Note over Producer,Service: The capture slot is available for the next session
   Service->>Live: Drain original journal; flush final samples
+  Live->>Store: Complete enhanced PCM journal
   Live->>ASR: Remaining live intervals
   ASR->>Store: Persist live transcript, preserve edits
-  Service->>Offline: Complete original recording
-  Offline->>Store: Enhanced WAV scratch
   Service->>Store: Normalize, encode and validate temporary M4A
   Service->>Store: Atomic publication and manifest commit
   Service->>Store: Retryable registered-source cleanup

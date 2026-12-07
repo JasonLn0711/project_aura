@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import uuid
+import wave
 
 from aura.audio.normalization import require_ffmpeg, require_ffprobe
 from aura.audio.recording_session import _fsync_directory, write_session_manifest
@@ -109,23 +110,54 @@ def validate_m4a(path: str | Path, reference: str | Path | None = None) -> dict:
     return info
 
 
+def _write_live_reuse_wav(source: Path, target: Path, delivery: dict) -> None:
+    directory = source.parent
+    journal = session_file(directory, delivery["journal"])
+    samples = delivery["samples"]
+    with wave.open(str(source), "rb") as raw, journal.open("rb") as processed:
+        if (raw.getnchannels(), raw.getsampwidth()) != (1, 2) or raw.getnframes() != samples or journal.stat().st_size != samples * 2:
+            raise ValueError("Live RE-USE audio is incomplete; original audio retained")
+        with wave.open(str(target), "wb") as wav:
+            wav.setparams(raw.getparams())
+            while block := processed.read(1024 * 1024):
+                wav.writeframesraw(block)
+    # Repair journals use absolute sample offsets in the same PCM format.
+    with target.open("r+b") as wav:
+        for repair in delivery["repairs"]:
+            start, end = repair["start"], repair["end"]
+            if not 0 <= start < end <= samples:
+                raise ValueError("RE-USE repair range is outside the original recording")
+            with session_file(directory, repair["path"]).open("rb") as stream:
+                stream.seek(start * 2)
+                data = stream.read((end - start) * 2)
+            if len(data) != (end - start) * 2:
+                raise ValueError("RE-USE repair audio is incomplete; original audio retained")
+            # Python's wave writer emits a canonical 44-byte PCM WAV header.
+            wav.seek(44 + start * 2)
+            wav.write(data)
+
+
 def prepare_recording_m4a(manifest_path: str | Path, target_dbfs: float = -20.0) -> Path:
     """Validate or atomically create delivery audio. Never remove source tracks."""
     from aura.audio.export import normalize_wav_to_recording_audio
     plan = recording_audio_plan(manifest_path)
     source, output = Path(plan["source"]), Path(plan["output"])
-    if output.exists():
-        manifest = json.loads(Path(manifest_path).read_text())
-        if manifest.get("enhancement_strategy") == "reuse-v1" and not manifest.get("offline_enhancement"):
-            raise RuntimeError("Existing M4A has no offline RE-USE receipt; original audio retained")
-        # Preserve an invalid existing export and all sources for explicit diagnosis.
-        validate_m4a(output, source)
-        return output
     manifest_path = Path(manifest_path)
     manifest = json.loads(manifest_path.read_text())
-    enhanced = None
+    delivery = manifest.get("reuse_delivery")
+    if output.exists():
+        # Preserve an invalid existing export and all sources for explicit diagnosis.
+        validate_m4a(output, source)
+        if delivery is None:
+            if manifest.get("enhancement_strategy") == "reuse-v1" and not manifest.get("offline_enhancement"):
+                raise RuntimeError("Existing M4A has no offline RE-USE receipt; original audio retained")
+            return output
+        if manifest.get("live_enhancement") == delivery:
+            return output
+        if source == output:
+            raise RuntimeError("Committed M4A does not match the live RE-USE receipt")
     encoding_source = source
-    if manifest.get("enhancement_strategy") == "reuse-v1":
+    if delivery is None and manifest.get("enhancement_strategy") == "reuse-v1":
         from aura.audio.reuse import ReuseWorker
         enhanced = source.with_name(".reuse-offline.wav")
         manifest["enhancement_phase"] = "offline"
@@ -141,15 +173,26 @@ def prepare_recording_m4a(manifest_path: str | Path, target_dbfs: float = -20.0)
         write_session_manifest(manifest_path, manifest)
         encoding_source = enhanced
     temporary = output.with_name(f".{output.stem}.{uuid.uuid4().hex}.m4a")
+    live_wav = temporary.with_suffix(".live.wav")
     try:
+        if delivery is not None:
+            manifest["enhancement_phase"] = "encoding"
+            write_session_manifest(manifest_path, manifest)
+            _write_live_reuse_wav(source, live_wav, delivery)
+            encoding_source = live_wav
         normalize_wav_to_recording_audio(encoding_source, target_dbfs, "m4a", remove_source=False, output_path=temporary)
         validate_m4a(temporary, source)
         with temporary.open("rb") as audio:
             os.fsync(audio.fileno())
         os.replace(temporary, output)
         _fsync_directory(output.parent)
+        if delivery is not None:
+            manifest["live_enhancement"] = delivery
+            write_session_manifest(manifest_path, manifest)
     finally:
         temporary.unlink(missing_ok=True)
+        if delivery is not None:
+            live_wav.unlink(missing_ok=True)
     return output
 
 

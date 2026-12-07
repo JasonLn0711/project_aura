@@ -14,8 +14,9 @@ def _export_progress(payload):
         manifest = json.loads((directory / 'session.json').read_text())
         phase = {'offline': 0, 'encoding': 1, 'committed': 2}.get(manifest.get('enhancement_phase'), 0)
         samples = int(manifest.get('enhancement_progress', {}).get('completed_samples', 0))
+        composing = max((p.stat().st_size for p in directory.glob('.*.live.wav')), default=0)
         encoded = max((p.stat().st_size for p in directory.glob('.*.m4a')), default=0)
-        return phase, samples, encoded
+        return phase, samples, composing, encoded
     except (OSError, ValueError, KeyError, TypeError):
         return None
 

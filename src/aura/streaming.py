@@ -26,6 +26,8 @@ def open_stream(core, sid, producer_id, tracks):
             raise ValueError('Session is not accepting a capture producer')
         if s['state'] not in ('recording', 'pausing', 'paused', 'stopping', 'recoverable', 'draining', 'exporting', 'ready'):
             raise ValueError('Session no longer accepts capture reconnection')
+        if s['state'] == 'recoverable' and s.get('interrupted_state', 'recording') in ('recording', 'pausing', 'paused'):
+            core._record_available()
         # After process interruption, reconcile the common complete PCM prefix.
         manifest_path = core.directory(sid) / 'session.json'
         if old and s['state'] == 'recoverable' and sid not in core.recordings and manifest_path.exists():

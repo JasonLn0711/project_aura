@@ -17,13 +17,13 @@ def capture(session_id, ssh=None):
     control = AuraClient(connection=client.connection)
     source_stop = threading.Event()
     session_stop = threading.Event()
-    shared = {"state": "starting", "frames": 0, "error": None, "tracks": None}
+    shared = {"state": "starting", "frames": 0, "error": None}
+    tracks = []
     reader = None
     recorder = None
     writer = None
     sent = 0
     sequence = 0
-    source_lock = threading.Lock()
 
     def watch():
         try:
@@ -40,16 +40,11 @@ def capture(session_id, ssh=None):
         try:
             while not source_stop.is_set():
                 frames = reader.read_tracks()
-                if source_stop.is_set():
-                    break
-                with source_lock:
-                    if shared["tracks"] is None:
-                        shared["tracks"] = list(frames)
-                    if list(frames) != shared["tracks"]:
-                        raise RuntimeError("Capture track layout changed")
-                    recorder.append_pcm({k: v.astype("<i2").tobytes() for k, v in frames.items()})
-                    recorder._flush()
-                    shared["frames"] += 1
+                if list(frames) != tracks:
+                    raise RuntimeError("Capture track layout changed")
+                recorder.append_pcm({k: v.astype("<i2").tobytes() for k, v in frames.items()})
+                recorder._flush()
+                shared["frames"] += 1
         except Exception as exc:
             if not source_stop.is_set():
                 shared["error"] = exc
@@ -62,21 +57,17 @@ def capture(session_id, ssh=None):
                 break
             time.sleep(0.1)
         if s["state"] != "recording":
-            raise RuntimeError(f'Capture cannot start while session is {s["state"]}')
+            return
         sequence = s["input_sequence"]
         directory = default_root() / "capture_sources" / session_id / uuid.uuid4().hex
         recorder = RecordingSession.start(directory, recording_name=session_id, capture_mode=s["source"], sample_rate=SAMPLE_RATE, sample_width=2)
-        reader = open_audio_reader(s["source"])
+        def claim(layout):
+            client.open_audio(session_id, layout)
+            tracks.extend(layout)
+        reader = open_audio_reader(s["source"], before_start=claim)
         writer = threading.Thread(target=record, daemon=True)
         writer.start()
         threading.Thread(target=watch, daemon=True).start()
-        while shared["tracks"] is None:
-            if source_stop.is_set() and not shared["error"]:
-                raise RuntimeError("Capture stopped before the first audio frame")
-            if shared["error"]:
-                raise shared["error"]
-            time.sleep(0.01)
-        client.open_audio(session_id, shared["tracks"])
         while True:
             if shared["error"]:
                 raise shared["error"]
@@ -84,7 +75,7 @@ def capture(session_id, ssh=None):
                 if shared["state"] in ("failed", "ready", "recoverable"):
                     break
                 parts = []
-                for track in shared["tracks"]:
+                for track in tracks:
                     with (directory / ".capture" / f"{track}.pcm").open("rb") as f:
                         f.seek(sent * CHUNK_SIZE * 2)
                         parts.append(f.read(CHUNK_SIZE * 2))
@@ -101,10 +92,11 @@ def capture(session_id, ssh=None):
                 sent += 1
             state = shared["state"]
             if state in ("pausing", "stopping"):
-                source_stop.set()
-                writer.join(timeout=1)
-                if writer.is_alive():
+                if reader is not None:
+                    source_stop.set()
+                    writer.join(timeout=1)
                     reader.close()
+                    reader = None
                     writer.join(timeout=2)
                 if writer.is_alive():
                     raise RuntimeError("Audio device did not acknowledge capture stop")
@@ -116,7 +108,6 @@ def capture(session_id, ssh=None):
                     break
                 shared["state"] = "paused"
             elif state == "recording" and source_stop.is_set():
-                reader.close()
                 reader = open_audio_reader(s["source"])
                 source_stop.clear()
                 writer = threading.Thread(target=record, daemon=True)

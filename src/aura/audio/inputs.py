@@ -356,7 +356,7 @@ class PyAudioCaptureReader:
             self.pa = None
 
 
-def open_audio_reader(mode):
+def open_audio_reader(mode, *, before_start=None):
     """Select the requested source explicitly; use native input for microphones."""
     if shutil.which("pactl") and shutil.which("parec"):
         source, sink = pulse_default_source_and_sink()
@@ -364,11 +364,15 @@ def open_audio_reader(mode):
         required = 2 if mode == LIVE_CAPTURE_SYSTEM_MICROPHONE else 1
         if len(selected) != required:
             raise RuntimeError(f"Requested {mode} capture sources are unavailable")
+        if before_start:
+            before_start(["mixed", *("system" if is_monitor_source(s) else "microphone" for s in selected)])
         reader = PulseCaptureReader(selected, mode)
         reader.start()
         return reader
     if mode != LIVE_CAPTURE_MICROPHONE:
         raise RuntimeError("System audio capture requires PulseAudio/PipeWire on this host")
+    if before_start:
+        before_start(["mixed"])
     import pyaudio
     with no_alsa_err(), suppress_native_stderr():
         pa = pyaudio.PyAudio()

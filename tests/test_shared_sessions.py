@@ -28,10 +28,16 @@ class Speech:
         return True
 
 
-def test_server(root):
+def test_server(root, exporting=None, release_export=None):
     from aura.service import serve
+    def inference(kind, payload):
+        if kind == "export" and exporting is not None and not exporting.is_set():
+            exporting.set()
+            if not release_export.wait(12):
+                raise TimeoutError("Test never released export")
+        return fake_inference(kind, payload)
     with patch("aura.audio.vad.SileroStreamVAD", return_value=Speech()):
-        serve(root, core=SessionCore(root, executor=fake_inference, diarization_factory=FakeDiarization))
+        serve(root, core=SessionCore(root, executor=inference, diarization_factory=FakeDiarization))
 
 
 def wait_state(client, sid, state):
@@ -142,6 +148,53 @@ class SharedSessionTests(unittest.TestCase):
             wait_state(self.core, sid, "stopping")
             self.core.request("producer.stopped", {"session_id": sid})
             wait_state(self.core, sid, "ready")
+
+    def test_next_recording_accepts_pcm_while_previous_wav_and_asr_are_blocked(self):
+        from threading import Event
+        from aura.audio.recording_session import RecordingSession
+
+        finalizing, finish_wav = Event(), Event()
+        finalize = RecordingSession.finalize
+        a = self.record()
+        self.core.request("producer.open", {"session_id": a})
+        first_pcm = b"\xe8\x03" * 480
+        second_pcm = b"\xd0\x07" * 480
+        self.core.ingest(a, 0, first_pcm, ["mixed"])
+
+        def blocked_finalize(recording, **kwargs):
+            if recording.session_dir == self.core.directory(a):
+                finalizing.set()
+                if not finish_wav.wait(5):
+                    raise TimeoutError("Test never released WAV finalization")
+            return finalize(recording, **kwargs)
+
+        with patch.object(RecordingSession, "finalize", blocked_finalize):
+            try:
+                self.assertEqual(self.core.request("stop", {"session_id": a})["state"], "stopping")
+                b = self.record_pending()
+                self.assertEqual(self.core.request("get", {"session_id": b})["state"], "starting")
+                with self.assertRaisesRegex(ValueError, "A recording is active"):
+                    self.record_pending()
+                self.core.request("producer.stopped", {"session_id": a})
+                self.assertTrue(finalizing.wait(5))
+                wait_state(self.core, b, "recording")
+                self.core.request("producer.open", {"session_id": b})
+                self.assertEqual(self.core.ingest(b, 0, second_pcm, ["mixed"])["input_sequence"], 1)
+                for sid, pcm in ((a, first_pcm), (b, second_pcm)):
+                    journal = self.core.directory(sid) / ".capture/mixed.pcm"
+                    self.assertEqual(journal.read_bytes(), pcm)
+                    self.core.request("edit", {"session_id": sid, "revision": 0, "text": sid})
+                self.core.request("stop", {"session_id": b})
+                self.core.request("producer.stopped", {"session_id": b})
+            finally:
+                finish_wav.set()
+            for sid in (a, b):
+                saved = wait_state(self.core, sid, "ready")
+                self.assertEqual(saved["transcript"], sid)
+                self.assertTrue(Path(saved["artifacts"]["m4a"]).is_relative_to(self.core.directory(sid)))
+
+    def record_pending(self):
+        return self.core.request("record", {"capture_location": "client"})["id"]
 
     def test_live_segmentation_options_schedule_and_legacy_sessions(self):
         import datetime
@@ -369,6 +422,10 @@ class TransportTests(unittest.TestCase):
                         return {"mixed": np.ones(480, dtype=np.int16)}
                     def close(self):
                         pass
+                def open_device(_mode, *, before_start=None):
+                    if before_start:
+                        before_start(["mixed"])
+                    return Device()
                 errors = []
                 with AuraClient(connection) as controller:
                     sid = controller.request("record", {"capture_location": "client", "options": {"audio_format": "wav"}})["id"]
@@ -378,7 +435,7 @@ class TransportTests(unittest.TestCase):
                             capture(sid)
                         except Exception as exc:
                             errors.append(exc)
-                    with patch("aura.producer.AuraClient", side_effect=lambda *a, **k: AuraClient(connection)), patch("aura.audio.inputs.open_audio_reader", return_value=Device()), patch.dict(os.environ, {"AURA_DATA_DIR": root}):
+                    with patch("aura.producer.AuraClient", side_effect=lambda *a, **k: AuraClient(connection)), patch("aura.audio.inputs.open_audio_reader", side_effect=open_device), patch.dict(os.environ, {"AURA_DATA_DIR": root}):
                         thread = threading.Thread(target=run_capture, daemon=True)
                         thread.start()
                         for _ in range(100):

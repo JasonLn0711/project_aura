@@ -24,6 +24,11 @@ class ReuseCapture:
         self.thread.join(timeout=5)
 
     def _run(self):
+        with self.core.live_enhancement_slot:
+            if not self.closed.is_set() and not self.core.shutdown:
+                self._consume()
+
+    def _consume(self):
         from aura.audio.reuse import ReuseWorker
         from aura.audio.vad import SileroStreamVAD, SpeechIntervals
         from aura.audio.enhancement_health import EnhancementHealth
