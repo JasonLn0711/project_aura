@@ -6,6 +6,10 @@
 
 ## Human-readable closeout events
 
+- [2026-12-07 — RE-USE stop and transcript archive](2026-12-07-transcript-archive/audit-event.md) — course audio removal, transcript preservation, and archive readback.
+
+- [2026-12-06: Missing RE-USE runtime and recording recovery](2026-12-06-reuse-runtime-repair/audit-event.md) — RTX 4090 runtime repair, original-audio custody and service verification.
+
 - [2026-11-20: Incremental transcript display and validation tooling](2026-10-17-live-streaming-reliability/audit-event.md#streaming-display-2026-11-20) — published implementation, evaluation scope, and the pending target-runtime gate.
 
 - [2026-10-18: Complete C4 architecture](2026-10-18-c4-architecture/audit-event.md) — selected source decisions, full-project model, local validation, FIRST PRINCIPLE routing and publication gates.

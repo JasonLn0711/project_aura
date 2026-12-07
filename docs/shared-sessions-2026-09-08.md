@@ -137,6 +137,11 @@ The [September 14 Planning note](https://github.com/JasonLn0711/planning-everyth
 records the operator clarification and its evidence boundary: documenting or
 testing the workflow does not authorize deletion of a real saved session.
 
+The [December 7 closeout](audit-events/2026-12-07-transcript-archive/audit-event.md#course-session-closeout)
+records a course session whose transcript was exported before authorized audio
+removal. The operator checked the session directory and the native capture
+directory separately.
+
 ## Adaptive live segmentation
 
 New recordings use adaptive endpointing and display completed recognition
@@ -670,6 +675,12 @@ options and deferred precision gate. The [public validation summary](../artifact
 separates 317 software tests from the two earlier real availability attempts.
 
 ## Recover transcription gaps
+
+For a missing RE-USE worker, provision and verify the runtime on the service
+host before recovery. Inspect the native spool and service cursor separately
+when the capture helper stopped during a failure. The [December 6 recovery
+case](audit-events/2026-12-06-reuse-runtime-repair/audit-event.md#recovery-and-evidence)
+shows how the retained native audio and recovered service export can differ.
 
 A recoverable ASR output error leaves a sample-indexed entry in `asr_issues` and
 allows capture and later chunks to continue. The CLI and GUI display the pending
