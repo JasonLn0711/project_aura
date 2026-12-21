@@ -6,6 +6,8 @@
 
 ## Human-readable closeout events
 
+- [2026-12-21 — Transcript archive reconciliation](2026-12-21-transcript-archive/audit-event.md) — version checks, duplicate handling and Drive readback.
+
 - [2026-12-07 — RE-USE stop and transcript archive](2026-12-07-transcript-archive/audit-event.md) — course audio removal, transcript preservation, and archive readback.
 
 - [2026-12-06: Missing RE-USE runtime and recording recovery](2026-12-06-reuse-runtime-repair/audit-event.md) — RTX 4090 runtime repair, original-audio custody and service verification.
